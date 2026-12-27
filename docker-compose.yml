@@ -1,37 +1,93 @@
 services:
- app:
-  build: .
-  ports:
-   - "5000:5000"
-  environment:
-   NODE_ENV: development
-   MONGO_URI: mongodb://mongodb:27017/task-manager
-   REDIS_URL: redis://redis:6379
-   PORT: 5000
-   BASE_URL: http://localhost:5000
-  depends_on:
-   redis:
-    condition: service_healthy
-   mongodb:
-    condition: service_started
-   
- mongodb:
-  image: mongo:7
-  volumes:
-   - mongo-data:/data/db
- 
- redis:
-  image: redis:7
-  ports:
-   - "6379:6379"
-  volumes:
-    - redis-data:/data
-  healthcheck:
-    test: ["CMD", "redis-cli", "ping"]
-    interval: 5s
-    timeout: 3s
-    retries: 5
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: task-management-backend:latest
+
+    container_name: tms-api
+
+    command: ["node", "src/server.js"]
+
+    restart: unless-stopped
+
+    init: true
+
+    stop_grace_period: 15s
+
+    env_file:
+      - .env
+    mem_limit: 320m
+
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      NODE_OPTIONS: --max-old-space-size=192
+      PORT: 5000
+      REDIS_URL: redis://redis:6379
+
+    ports:
+      - "127.0.0.1:5000:5000"
+
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker:
+    image: task-management-backend:latest
+
+    container_name: tms-worker
+
+    command: ["node", "src/workers/task.worker.js"]
+
+    restart: unless-stopped
+
+    init: true
+
+    stop_grace_period: 60s
+
+    env_file:
+      - .env
+    mem_limit: 256m
+
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      NODE_OPTIONS: --max-old-space-size=160
+      REDIS_URL: redis://redis:6379
+
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+
+    container_name: tms-redis
+
+    restart: unless-stopped
+
+    init: true
+
+    mem_limit: 160m
+
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 96mb
+      - --maxmemory-policy
+      - noeviction
+
+    volumes:
+      - redis-data:/data
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
 
 volumes:
-  mongo-data:
   redis-data:

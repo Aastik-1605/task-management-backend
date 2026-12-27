@@ -6,4 +6,8 @@ const taskQueue = new Queue(TASK_QUEUE_NAME, {
   connection: queueRedisConnection,
 });
 
-export { taskQueue };
+const closeTaskQueue = async () => {
+  await taskQueue.close();
+};
+
+export { taskQueue, closeTaskQueue };
