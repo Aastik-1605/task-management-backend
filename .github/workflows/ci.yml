@@ -1,0 +1,119 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - main
+      - feature/production-deployment
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Backend Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      NODE_ENV: test
+      CI: "true"
+
+      MONGO_URI: mongodb://127.0.0.1:27018/task-management-test?replicaSet=rs0&directConnection=true
+      REDIS_URL: redis://127.0.0.1:6380
+
+      TEST_MONGO_URI: mongodb://127.0.0.1:27018/task-management-test?replicaSet=rs0&directConnection=true
+      TEST_REDIS_URL: redis://127.0.0.1:6380
+
+      JWT_ACCESS_SECRET: ${{ secrets.CI_JWT_ACCESS_SECRET || 'ci-only-fallback-secret-key-at-least-32-characters' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d \
+            --name ci-mongodb \
+            --network host \
+            mongo:8.0 \
+            mongod --replSet rs0 --bind_ip_all --port 27018
+
+      - name: Wait for MongoDB
+        run: |
+          for i in {1..30}; do
+            if docker exec ci-mongodb mongosh \
+              --host 127.0.0.1 \
+              --port 27018 \
+              --quiet \
+              --eval "db.adminCommand('ping').ok" 2>/dev/null | grep -q 1; then
+              echo "MongoDB is accepting connections."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "MongoDB failed to start."
+          docker logs ci-mongodb
+          exit 1
+
+      - name: Initialise MongoDB replica set
+        run: |
+          docker exec ci-mongodb mongosh \
+            --host 127.0.0.1 \
+            --port 27018 \
+            --quiet \
+            --eval "rs.initiate({
+              _id: 'rs0',
+              members: [{ _id: 0, host: '127.0.0.1:27018' }]
+            })"
+
+      - name: Wait for MongoDB primary
+        run: |
+          for i in {1..30}; do
+            if docker exec ci-mongodb mongosh \
+              --host 127.0.0.1 \
+              --port 27018 \
+              --quiet \
+              --eval "rs.status().myState" 2>/dev/null | grep -q 1; then
+              echo "MongoDB replica set is PRIMARY."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "MongoDB replica set failed to become PRIMARY."
+          docker logs ci-mongodb
+          exit 1
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Run integration tests
+        run: npm run test:integration

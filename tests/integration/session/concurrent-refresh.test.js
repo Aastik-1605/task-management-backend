@@ -20,18 +20,24 @@ const redisUrl = new URL(testRedisUrl);
 
 const databaseName = mongoUrl.pathname.slice(1);
 
+const allowedMongoHosts = ["localhost", "127.0.0.1"];
+const allowedMongoPorts = ["27018"];
+
+const allowedRedisHosts = ["localhost", "127.0.0.1"];
+const allowedRedisPorts = ["6380"];
+
 if (
   databaseName !== "task-management-test" ||
-  !["localhost", "127.0.0.1"].includes(mongoUrl.hostname) ||
-  mongoUrl.port !== "27018" ||
+  !allowedMongoHosts.includes(mongoUrl.hostname) ||
+  !allowedMongoPorts.includes(mongoUrl.port) ||
   mongoUrl.searchParams.get("replicaSet") !== "rs0"
 ) {
   throw new Error("Unsafe MongoDB test configuration.");
 }
 
 if (
-  !["localhost", "127.0.0.1"].includes(redisUrl.hostname) ||
-  redisUrl.port !== "6380"
+  !allowedRedisHosts.includes(redisUrl.hostname) ||
+  !allowedRedisPorts.includes(redisUrl.port)
 ) {
   throw new Error("Unsafe Redis test configuration.");
 }
