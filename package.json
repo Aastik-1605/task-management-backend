@@ -8,7 +8,9 @@
     "start": "node src/server.js",
     "seed:admin": "node scripts/admin/seedAdmin.js",
     "seed:benchmark": "node scripts/benchmark/generateBenchmarkData.js",
-    "worker": "node src/workers/task.worker.js"
+    "worker": "node src/workers/task.worker.js",
+    "test": "node --test tests/unit/*.test.js",
+    "test:integration": "node --test tests/integration/**/*.test.js"
   },
   "keywords": [],
   "author": "",
