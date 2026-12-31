@@ -411,52 +411,130 @@ jobs:
 
           sudo docker compose up -d --build api worker
 
-          echo "Waiting for API health..."
+          echo "Waiting for API HTTP health..."
 
-          API_HEALTHY=false
+          API_HTTP_HEALTHY=false
 
           for attempt in $(seq 1 30); do
-            if curl --fail --silent \
+            if curl \
+              --connect-timeout 3 \
+              --max-time 5 \
+              --fail \
+              --silent \
+              --show-error \
               http://127.0.0.1:5000/health > /dev/null; then
 
-              API_HEALTHY=true
-              echo "API health check passed."
+              API_HTTP_HEALTHY=true
+              echo "API HTTP health check passed."
               break
             fi
 
             sleep 2
           done
 
-          if [ "$API_HEALTHY" != "true" ]; then
-            echo "API failed to become healthy."
+          if [ "$API_HTTP_HEALTHY" != "true" ]; then
+            echo "API HTTP health check failed."
 
             sudo docker compose ps
-            sudo docker compose logs --tail=100 api worker
+            sudo docker compose logs --tail=100 api worker redis
 
             exit 1
           fi
 
-          echo "Verifying production services..."
+          echo "Verifying API Docker health..."
 
-          for service in api worker redis; do
-            if ! sudo docker compose ps \
-              --services \
-              --filter status=running |
-              grep -Fxq "$service"; then
+          API_CONTAINER_ID=$(sudo docker compose ps -q api)
 
-              echo "Service $service is not running."
+          if [ -z "$API_CONTAINER_ID" ]; then
+            echo "API container not found."
+            sudo docker compose ps
+            exit 1
+          fi
 
-              sudo docker compose ps
-              sudo docker compose logs --tail=100 "$service"
+          API_DOCKER_HEALTHY=false
 
-              exit 1
+          for attempt in $(seq 1 45); do
+            API_STATUS=$(sudo docker inspect \
+              --format '{{.State.Health.Status}}' \
+              "$API_CONTAINER_ID")
+
+            if [ "$API_STATUS" = "healthy" ]; then
+              API_DOCKER_HEALTHY=true
+              echo "API Docker health check passed."
+              break
             fi
+
+            if [ "$API_STATUS" = "unhealthy" ]; then
+              echo "API container is unhealthy."
+              break
+            fi
+
+            sleep 2
           done
 
-          echo "All production services are running."
+          if [ "$API_DOCKER_HEALTHY" != "true" ]; then
+            echo "API Docker health verification failed."
 
+            sudo docker compose ps
+            sudo docker compose logs --tail=100 api
+
+            exit 1
+          fi
+
+          echo "Verifying Redis health..."
+
+          REDIS_CONTAINER_ID=$(sudo docker compose ps -q redis)
+
+          if [ -z "$REDIS_CONTAINER_ID" ]; then
+            echo "Redis container not found."
+            sudo docker compose ps
+            exit 1
+          fi
+
+          REDIS_STATUS=$(sudo docker inspect \
+            --format '{{.State.Health.Status}}' \
+            "$REDIS_CONTAINER_ID")
+
+          if [ "$REDIS_STATUS" != "healthy" ]; then
+            echo "Redis is not healthy. Status: $REDIS_STATUS"
+
+            sudo docker compose ps
+            sudo docker compose logs --tail=100 redis
+
+            exit 1
+          fi
+
+          echo "Redis health check passed."
+
+          echo "Verifying worker availability..."
+
+          WORKER_CONTAINER_ID=$(sudo docker compose ps -q worker)
+
+          if [ -z "$WORKER_CONTAINER_ID" ]; then
+            echo "Worker container not found."
+            sudo docker compose ps
+            exit 1
+          fi
+
+          WORKER_STATUS=$(sudo docker inspect \
+            --format '{{.State.Status}}' \
+            "$WORKER_CONTAINER_ID")
+
+          if [ "$WORKER_STATUS" != "running" ]; then
+            echo "Worker is not running. Status: $WORKER_STATUS"
+
+            sudo docker compose ps
+            sudo docker compose logs --tail=100 worker
+
+            exit 1
+          fi
+
+          echo "Worker availability check passed."
+
+          echo "Final production service status:"
           sudo docker compose ps
 
+          echo "All production deployment health checks passed."
           echo "Production deployment completed successfully."
 
           REMOTE_SCRIPT
