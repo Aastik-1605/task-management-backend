@@ -29,3 +29,12 @@ coverage/
 # Temporary files
 tmp/
 temp/
+
+# Local administrative utilities
+scripts/admin/rotateAdminPassword.js
+
+# Temporary local database connectivity test
+scripts/admin/testAtlasConnection.js
+
+# Local diagnostic scripts
+testing/redis-duplicate-test.js

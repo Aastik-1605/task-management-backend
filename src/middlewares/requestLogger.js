@@ -10,7 +10,7 @@ const requestLogger = (req, res, next) => {
       requestId: req.requestId,
       ip: req.ip,
       method: req.method,
-      path: req.originalUrl,
+      path: req.path,
       statusCode: res.statusCode,
       duration,
     };

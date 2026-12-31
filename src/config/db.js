@@ -9,16 +9,19 @@ const connectDB = async () => {
     logger.info("MongoDB connected!");
   } catch (error) {
     logger.error(error, "MongoDB connection failed");
-    process.exit(1);
+    throw error;
   }
 };
 
 const closeDB = async () => {
   try {
-    await mongoose.connection.close();
-    logger.info(" MongoDB disconnected!");
+    if (mongoose.connection.readyState !== 0) {
+      await mongoose.connection.close();
+      logger.info("MongoDB disconnected!");
+    }
   } catch (error) {
     logger.error(error, "MongoDB disconnection failed");
+    throw error;
   }
 };
 

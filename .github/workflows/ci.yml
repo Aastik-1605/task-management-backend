@@ -1,0 +1,420 @@
+name: Backend CI/CD
+
+on:
+  push:
+    branches:
+      - main
+      - feature/production-deployment
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Keep CI runs independent for each branch.
+concurrency:
+  group: backend-cicd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ==========================================
+  # JOB 1: CONTINUOUS INTEGRATION
+  # ==========================================
+
+  test:
+    name: Run Backend Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6380:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      NODE_ENV: test
+      CI: "true"
+
+      MONGO_URI: mongodb://127.0.0.1:27018/task-management-test?replicaSet=rs0&directConnection=true
+      REDIS_URL: redis://127.0.0.1:6380
+
+      TEST_MONGO_URI: mongodb://127.0.0.1:27018/task-management-test?replicaSet=rs0&directConnection=true
+      TEST_REDIS_URL: redis://127.0.0.1:6380
+
+      JWT_ACCESS_SECRET: ${{ secrets.CI_JWT_ACCESS_SECRET || 'ci-only-fallback-secret-key-at-least-32-characters' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start MongoDB replica set
+        run: |
+          docker run -d \
+            --name ci-mongodb \
+            --network host \
+            mongo:8.0 \
+            mongod --replSet rs0 --bind_ip_all --port 27018
+
+      - name: Wait for MongoDB
+        run: |
+          for i in {1..30}; do
+            if docker exec ci-mongodb mongosh \
+              --host 127.0.0.1 \
+              --port 27018 \
+              --quiet \
+              --eval "db.adminCommand('ping').ok" 2>/dev/null | grep -q 1; then
+
+              echo "MongoDB is accepting connections."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "MongoDB failed to start."
+          docker logs ci-mongodb
+          exit 1
+
+      - name: Initialise MongoDB replica set
+        run: |
+          docker exec ci-mongodb mongosh \
+            --host 127.0.0.1 \
+            --port 27018 \
+            --quiet \
+            --eval "rs.initiate({
+              _id: 'rs0',
+              members: [{ _id: 0, host: '127.0.0.1:27018' }]
+            })"
+
+      - name: Wait for MongoDB primary
+        run: |
+          for i in {1..30}; do
+            if docker exec ci-mongodb mongosh \
+              --host 127.0.0.1 \
+              --port 27018 \
+              --quiet \
+              --eval "rs.status().myState" 2>/dev/null | grep -q 1; then
+
+              echo "MongoDB replica set is PRIMARY."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "MongoDB replica set failed to become PRIMARY."
+          docker logs ci-mongodb
+          exit 1
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Run integration tests
+        run: npm run test:integration
+
+  # ==========================================
+  # JOB 2: CONTINUOUS DEPLOYMENT
+  # ==========================================
+
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: test
+
+    # Only deploy after successful tests on main.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    # Serialize production deployments across workflow runs.
+    concurrency:
+      group: production-deployment
+      cancel-in-progress: false
+
+    timeout-minutes: 15
+
+    # Required for GitHub OIDC authentication.
+    permissions:
+      contents: read
+      id-token: write
+
+    environment:
+      name: production
+
+    steps:
+      # --------------------------------------
+      # STEP 1: Authenticate with AWS using OIDC
+      # --------------------------------------
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+          role-session-name: GitHubActionsProductionDeployment
+
+      # --------------------------------------
+      # STEP 2: Retrieve GitHub runner public IP
+      # --------------------------------------
+
+      - name: Get GitHub runner public IP
+        id: runner_ip
+        run: |
+          set -euo pipefail
+
+          RUNNER_IP=$(curl -4 -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+
+          if [[ ! "$RUNNER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo "Failed to retrieve a valid IPv4 address."
+            exit 1
+          fi
+
+          echo "Runner public IP: $RUNNER_IP"
+
+          echo "ip=$RUNNER_IP" >> "$GITHUB_OUTPUT"
+
+      # --------------------------------------
+      # STEP 3: Temporarily allow SSH access
+      # --------------------------------------
+
+      - name: Allow temporary SSH access
+        id: allow_ssh
+        env:
+          EC2_SECURITY_GROUP_ID: ${{ secrets.EC2_SECURITY_GROUP_ID }}
+          RUNNER_IP: ${{ steps.runner_ip.outputs.ip }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$EC2_SECURITY_GROUP_ID" ] || [ -z "$RUNNER_IP" ]; then
+            echo "Security Group ID or runner IP is missing."
+            exit 1
+          fi
+
+          echo "Adding temporary SSH access for $RUNNER_IP/32"
+
+          aws ec2 authorize-security-group-ingress \
+            --group-id "$EC2_SECURITY_GROUP_ID" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "$RUNNER_IP/32"
+
+          echo "rule_added=true" >> "$GITHUB_OUTPUT"
+
+          echo "Temporary SSH access successfully configured."
+
+      # --------------------------------------
+      # STEP 4: Configure SSH
+      # --------------------------------------
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$EC2_SSH_KEY" ] || [ -z "$EC2_KNOWN_HOSTS" ]; then
+            echo "Required SSH secrets are missing."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # --------------------------------------
+      # STEP 5: Verify EC2 connectivity
+      # --------------------------------------
+
+      - name: Verify EC2 connectivity
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$EC2_HOST" ]; then
+            echo "EC2_HOST secret is missing."
+            exit 1
+          fi
+
+          ssh \
+            -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            ubuntu@"$EC2_HOST" \
+            "docker --version &&
+             docker compose version &&
+             test -d /home/ubuntu/task-management-backend &&
+             test -f /home/ubuntu/task-management-backend/.env &&
+             echo 'Production prerequisites verified.'"
+
+      # --------------------------------------
+      # STEP 6: Deploy exact CI commit
+      # --------------------------------------
+
+      - name: Deploy application
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          DEPLOY_SHA: ${{ github.sha }}
+
+        run: |
+          set -euo pipefail
+
+          ssh \
+            -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            ubuntu@"$EC2_HOST" \
+            "DEPLOY_SHA='$DEPLOY_SHA' bash -se" <<'REMOTE_SCRIPT'
+
+          set -Eeuo pipefail
+
+          cd /home/ubuntu/task-management-backend
+
+          echo "Fetching main branch..."
+          git fetch origin main
+
+          echo "Requested deployment commit: $DEPLOY_SHA"
+
+          git cat-file -e "${DEPLOY_SHA}^{commit}"
+
+          if ! git merge-base --is-ancestor "$DEPLOY_SHA" origin/main; then
+            echo "Deployment commit is not part of origin/main."
+            exit 1
+          fi
+
+          echo "Checking out exact deployment commit..."
+
+          git checkout -B main "$DEPLOY_SHA"
+          git reset --hard "$DEPLOY_SHA"
+
+          ACTUAL_SHA=$(git rev-parse HEAD)
+
+          if [ "$ACTUAL_SHA" != "$DEPLOY_SHA" ]; then
+            echo "Deployment commit verification failed."
+            exit 1
+          fi
+
+          echo "Verified deployment commit: $ACTUAL_SHA"
+
+          echo "Building and restarting API and worker..."
+
+          sudo docker compose up -d --build api worker
+
+          echo "Waiting for API health..."
+
+          API_HEALTHY=false
+
+          for attempt in $(seq 1 30); do
+
+            if curl --fail --silent \
+              http://127.0.0.1:5000/health > /dev/null; then
+
+              API_HEALTHY=true
+              echo "API health check passed."
+              break
+            fi
+
+            sleep 2
+
+          done
+
+          if [ "$API_HEALTHY" != "true" ]; then
+
+            echo "API failed to become healthy."
+
+            sudo docker compose ps
+            sudo docker compose logs --tail=100 api worker
+
+            exit 1
+          fi
+
+          echo "Verifying production services..."
+
+          for service in api worker redis; do
+
+            if ! sudo docker compose ps \
+              --services \
+              --filter status=running |
+              grep -Fxq "$service"; then
+
+              echo "Service $service is not running."
+
+              sudo docker compose ps
+              sudo docker compose logs --tail=100 "$service"
+
+              exit 1
+            fi
+
+          done
+
+          echo "All production services are running."
+
+          sudo docker compose ps
+
+          echo "Production deployment completed successfully."
+
+          REMOTE_SCRIPT
+
+      # --------------------------------------
+      # STEP 7: Remove temporary SSH access
+      # --------------------------------------
+
+      - name: Remove temporary SSH access
+        if: always() && steps.allow_ssh.outputs.rule_added == 'true'
+        env:
+          EC2_SECURITY_GROUP_ID: ${{ secrets.EC2_SECURITY_GROUP_ID }}
+          RUNNER_IP: ${{ steps.runner_ip.outputs.ip }}
+
+        run: |
+          set -euo pipefail
+
+          echo "Removing temporary SSH access for $RUNNER_IP/32"
+
+          aws ec2 revoke-security-group-ingress \
+            --group-id "$EC2_SECURITY_GROUP_ID" \
+            --protocol tcp \
+            --port 22 \
+            --cidr "$RUNNER_IP/32"
+
+          echo "Temporary SSH access successfully removed."
+
+      # --------------------------------------
+      # STEP 8: Remove SSH credentials
+      # --------------------------------------
+
+      - name: Remove SSH credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+          rm -f ~/.ssh/known_hosts
