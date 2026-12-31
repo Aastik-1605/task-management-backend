@@ -1,4 +1,4 @@
-name: Backend CI
+name: Backend CI/CD
 
 on:
   push:
@@ -13,7 +13,16 @@ on:
 permissions:
   contents: read
 
+# Keep CI runs independent for each branch.
+concurrency:
+  group: backend-cicd-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  # ==========================================
+  # JOB 1: CONTINUOUS INTEGRATION
+  # ==========================================
+
   test:
     name: Run Backend Tests
     runs-on: ubuntu-latest
@@ -71,6 +80,7 @@ jobs:
               --port 27018 \
               --quiet \
               --eval "db.adminCommand('ping').ok" 2>/dev/null | grep -q 1; then
+
               echo "MongoDB is accepting connections."
               exit 0
             fi
@@ -101,6 +111,7 @@ jobs:
               --port 27018 \
               --quiet \
               --eval "rs.status().myState" 2>/dev/null | grep -q 1; then
+
               echo "MongoDB replica set is PRIMARY."
               exit 0
             fi
@@ -117,3 +128,206 @@ jobs:
 
       - name: Run integration tests
         run: npm run test:integration
+
+  # ==========================================
+  # JOB 2: CONTINUOUS DEPLOYMENT
+  # ==========================================
+
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: test
+
+    # Only deploy after successful tests on main.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    # Serialize production deployments across workflow runs.
+    concurrency:
+      group: production-deployment
+      cancel-in-progress: false
+
+    timeout-minutes: 15
+
+    environment:
+      name: production
+
+    steps:
+      # --------------------------------------
+      # STEP 1: Configure SSH
+      # --------------------------------------
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$EC2_SSH_KEY" ] || [ -z "$EC2_KNOWN_HOSTS" ]; then
+            echo "Required SSH secrets are missing."
+            exit 1
+          fi
+
+          mkdir -p ~/.ssh
+
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      # --------------------------------------
+      # STEP 2: Verify EC2 connectivity
+      # --------------------------------------
+
+      - name: Verify EC2 connectivity
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "$EC2_HOST" ]; then
+            echo "EC2_HOST secret is missing."
+            exit 1
+          fi
+
+          ssh \
+            -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            ubuntu@"$EC2_HOST" \
+            "docker --version &&
+             docker compose version &&
+             test -d /home/ubuntu/task-management-backend &&
+             test -f /home/ubuntu/task-management-backend/.env &&
+             echo 'Production prerequisites verified.'"
+
+      # --------------------------------------
+      # STEP 3: Deploy exact CI commit
+      # --------------------------------------
+
+      - name: Deploy application
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          DEPLOY_SHA: ${{ github.sha }}
+
+        run: |
+          set -euo pipefail
+
+          ssh \
+            -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=10 \
+            -o StrictHostKeyChecking=yes \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            ubuntu@"$EC2_HOST" \
+            "DEPLOY_SHA='$DEPLOY_SHA' bash -se" <<'REMOTE_SCRIPT'
+
+          set -Eeuo pipefail
+
+          cd /home/ubuntu/task-management-backend
+
+          echo "Fetching main branch..."
+          git fetch origin main
+
+          echo "Requested deployment commit: $DEPLOY_SHA"
+
+          # Ensure the requested commit exists in fetched main history.
+          git cat-file -e "${DEPLOY_SHA}^{commit}"
+
+          if ! git merge-base --is-ancestor "$DEPLOY_SHA" origin/main; then
+            echo "Deployment commit is not part of origin/main."
+            exit 1
+          fi
+
+          echo "Checking out exact deployment commit..."
+
+          git checkout -B main "$DEPLOY_SHA"
+          git reset --hard "$DEPLOY_SHA"
+
+          # Verify the exact revision.
+          ACTUAL_SHA=$(git rev-parse HEAD)
+
+          if [ "$ACTUAL_SHA" != "$DEPLOY_SHA" ]; then
+            echo "Deployment commit verification failed."
+            exit 1
+          fi
+
+          echo "Verified deployment commit: $ACTUAL_SHA"
+
+          echo "Building and restarting API and worker..."
+
+          sudo docker compose up -d --build api worker
+
+          echo "Waiting for API health..."
+
+          API_HEALTHY=false
+
+          for attempt in $(seq 1 30); do
+
+            if curl --fail --silent \
+              http://127.0.0.1:5000/health > /dev/null; then
+
+              API_HEALTHY=true
+              echo "API health check passed."
+              break
+            fi
+
+            sleep 2
+
+          done
+
+          if [ "$API_HEALTHY" != "true" ]; then
+
+            echo "API failed to become healthy."
+
+            sudo docker compose ps
+            sudo docker compose logs --tail=100 api worker
+
+            exit 1
+          fi
+
+          echo "Verifying production services..."
+
+          for service in api worker redis; do
+
+            if ! sudo docker compose ps \
+              --services \
+              --filter status=running |
+              grep -Fxq "$service"; then
+
+              echo "Service $service is not running."
+
+              sudo docker compose ps
+              sudo docker compose logs --tail=100 "$service"
+
+              exit 1
+            fi
+
+          done
+
+          echo "All production services are running."
+
+          sudo docker compose ps
+
+          echo "Production deployment completed successfully."
+
+          REMOTE_SCRIPT
+
+      # --------------------------------------
+      # STEP 4: Remove SSH credentials
+      # --------------------------------------
+
+      - name: Remove SSH credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/deploy_key
+          rm -f ~/.ssh/known_hosts
