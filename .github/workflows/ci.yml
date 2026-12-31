@@ -229,7 +229,7 @@ jobs:
             exit 1
           fi
 
-          EXPECTED_SUBJECT="repo:Aastik-1605/task-management-backend:environment:production"
+          EXPECTED_SUB="repo:Aastik-1605@116825828/task-management-backend@1491614225:environment:production"
 
           if [ "$SUBJECT" != "$EXPECTED_SUBJECT" ]; then
             echo "OIDC subject does not match the expected IAM trust policy."
