@@ -310,12 +310,10 @@ jobs:
 
           mkdir -p ~/.ssh
 
-          # Reconstruct the original private key from Base64.
           printf '%s' "$EC2_SSH_KEY_B64" | base64 --decode > ~/.ssh/deploy_key
 
           chmod 600 ~/.ssh/deploy_key
 
-          # Validate the reconstructed private key.
           ssh-keygen -y -f ~/.ssh/deploy_key > /dev/null
 
           printf '%s\n' "$EC2_KNOWN_HOSTS" > ~/.ssh/known_hosts
@@ -355,10 +353,10 @@ jobs:
              echo 'Production prerequisites verified.'"
 
       # --------------------------------------
-      # STEP 7: Deploy exact CI commit
+      # STEP 7: Deploy with automatic rollback
       # --------------------------------------
 
-      - name: Deploy application
+      - name: Deploy application with rollback
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           DEPLOY_SHA: ${{ github.sha }}
@@ -379,12 +377,26 @@ jobs:
 
           set -Eeuo pipefail
 
-          cd /home/ubuntu/task-management-backend
+          APP_DIR="/home/ubuntu/task-management-backend"
+          STATE_DIR="/home/ubuntu/.task-management-backend"
+          STATE_FILE="$STATE_DIR/last_successful_sha"
+
+          cd "$APP_DIR"
+
+          # --------------------------------------
+          # STEP 7.1: Fetch and validate commit
+          # --------------------------------------
 
           echo "Fetching main branch..."
+
           git fetch origin main
 
           echo "Requested deployment commit: $DEPLOY_SHA"
+
+          if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Invalid deployment SHA."
+            exit 1
+          fi
 
           git cat-file -e "${DEPLOY_SHA}^{commit}"
 
@@ -393,71 +405,397 @@ jobs:
             exit 1
           fi
 
-          echo "Checking out exact deployment commit..."
+          echo "Deployment commit validation successful."
 
-          git checkout -B main "$DEPLOY_SHA"
-          git reset --hard "$DEPLOY_SHA"
+          # --------------------------------------
+          # STEP 7.2: Read previous deployment SHA
+          # --------------------------------------
 
-          ACTUAL_SHA=$(git rev-parse HEAD)
+          mkdir -p "$STATE_DIR"
 
-          if [ "$ACTUAL_SHA" != "$DEPLOY_SHA" ]; then
-            echo "Deployment commit verification failed."
-            exit 1
-          fi
+          if [ -f "$STATE_FILE" ]; then
 
-          echo "Verified deployment commit: $ACTUAL_SHA"
+            PREVIOUS_DEPLOY_SHA=$(cat "$STATE_FILE")
 
-          echo "Building and restarting API and worker..."
+            echo "Previously recorded deployment: $PREVIOUS_DEPLOY_SHA"
 
-          sudo docker compose up -d --build api worker
-
-          echo "Waiting for API health..."
-
-          API_HEALTHY=false
-
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent \
-              http://127.0.0.1:5000/health > /dev/null; then
-
-              API_HEALTHY=true
-              echo "API health check passed."
-              break
-            fi
-
-            sleep 2
-          done
-
-          if [ "$API_HEALTHY" != "true" ]; then
-            echo "API failed to become healthy."
-
-            sudo docker compose ps
-            sudo docker compose logs --tail=100 api worker
-
-            exit 1
-          fi
-
-          echo "Verifying production services..."
-
-          for service in api worker redis; do
-            if ! sudo docker compose ps \
-              --services \
-              --filter status=running |
-              grep -Fxq "$service"; then
-
-              echo "Service $service is not running."
-
-              sudo docker compose ps
-              sudo docker compose logs --tail=100 "$service"
-
+            if [[ ! "$PREVIOUS_DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Stored deployment SHA is invalid."
               exit 1
             fi
-          done
 
-          echo "All production services are running."
+          else
 
-          sudo docker compose ps
+            echo "No deployment state file found."
+            echo "Initializing using the current EC2 commit."
 
-          echo "Production deployment completed successfully."
+            PREVIOUS_DEPLOY_SHA=$(git rev-parse HEAD)
+
+            if [[ ! "$PREVIOUS_DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Unable to identify current deployment baseline."
+              exit 1
+            fi
+
+            git cat-file -e "${PREVIOUS_DEPLOY_SHA}^{commit}"
+
+            TEMP_STATE_FILE=$(mktemp "$STATE_DIR/.last_successful_sha.XXXXXX")
+
+            if ! printf '%s\n' "$PREVIOUS_DEPLOY_SHA" > "$TEMP_STATE_FILE" ||
+               ! mv "$TEMP_STATE_FILE" "$STATE_FILE"; then
+
+              echo "Failed to initialize deployment state file."
+              rm -f "${TEMP_STATE_FILE:-}"
+              exit 1
+            fi
+
+          fi
+
+          echo "Previous successful deployment: $PREVIOUS_DEPLOY_SHA"
+
+          git cat-file -e "${PREVIOUS_DEPLOY_SHA}^{commit}"
+
+          # --------------------------------------
+          # STEP 7.3: Safe deployment state writer
+          # --------------------------------------
+
+          write_deployment_state() {
+
+            TARGET_SHA="$1"
+
+            TEMP_STATE_FILE=$(mktemp "$STATE_DIR/.last_successful_sha.XXXXXX") || {
+              echo "Unable to create temporary deployment state file."
+              return 1
+            }
+
+            if printf '%s\n' "$TARGET_SHA" > "$TEMP_STATE_FILE" &&
+               mv "$TEMP_STATE_FILE" "$STATE_FILE"; then
+
+              echo "Deployment state saved: $TARGET_SHA"
+              return 0
+
+            fi
+
+            echo "Failed to write deployment state."
+            rm -f "$TEMP_STATE_FILE" || true
+
+            return 1
+          }
+
+          # --------------------------------------
+          # STEP 7.4: Define deployment function
+          # --------------------------------------
+
+          deploy_and_verify() {
+
+            TARGET_SHA="$1"
+
+            echo ""
+            echo "======================================"
+            echo "Deploying commit: $TARGET_SHA"
+            echo "======================================"
+
+            echo "Checking out deployment commit..."
+
+            git checkout -B main "$TARGET_SHA" || return 1
+
+            git reset --hard "$TARGET_SHA" || return 1
+
+            ACTUAL_SHA=$(git rev-parse HEAD) || return 1
+
+            if [ "$ACTUAL_SHA" != "$TARGET_SHA" ]; then
+              echo "Deployment commit verification failed."
+              return 1
+            fi
+
+            echo "Verified commit: $ACTUAL_SHA"
+
+            # ----------------------------------
+            # Build and restart API and worker
+            # ----------------------------------
+
+            echo "Building and restarting application..."
+
+            sudo docker compose up -d --build api worker || return 1
+
+            # ----------------------------------
+            # API HTTP health check
+            # ----------------------------------
+
+            echo "Waiting for API HTTP health..."
+
+            API_HTTP_HEALTHY=false
+
+            for attempt in $(seq 1 30); do
+
+              if curl \
+                --connect-timeout 3 \
+                --max-time 5 \
+                --fail \
+                --silent \
+                --show-error \
+                http://127.0.0.1:5000/health > /dev/null; then
+
+                API_HTTP_HEALTHY=true
+
+                echo "API HTTP health check passed."
+
+                break
+              fi
+
+              sleep 2
+            done
+
+            if [ "$API_HTTP_HEALTHY" != "true" ]; then
+
+              echo "API HTTP health check failed."
+
+              sudo docker compose ps || true
+              sudo docker compose logs --tail=100 api worker redis || true
+
+              return 1
+            fi
+
+            # ----------------------------------
+            # API Docker health check
+            # ----------------------------------
+
+            echo "Verifying API Docker health..."
+
+            API_CONTAINER_ID=$(sudo docker compose ps -q api) || return 1
+
+            if [ -z "$API_CONTAINER_ID" ]; then
+              echo "API container not found."
+              sudo docker compose ps || true
+              return 1
+            fi
+
+            API_DOCKER_HEALTH_CONFIGURED=$(sudo docker inspect \
+              --format '{{if .State.Health}}true{{else}}false{{end}}' \
+              "$API_CONTAINER_ID") || return 1
+
+            if [ "$API_DOCKER_HEALTH_CONFIGURED" = "true" ]; then
+
+              API_DOCKER_HEALTHY=false
+
+              for attempt in $(seq 1 45); do
+
+                API_STATUS=$(sudo docker inspect \
+                  --format '{{.State.Health.Status}}' \
+                  "$API_CONTAINER_ID") || return 1
+
+                if [ "$API_STATUS" = "healthy" ]; then
+
+                  API_DOCKER_HEALTHY=true
+
+                  echo "API Docker health check passed."
+
+                  break
+                fi
+
+                if [ "$API_STATUS" = "unhealthy" ]; then
+                  echo "API container is unhealthy."
+                  break
+                fi
+
+                sleep 2
+              done
+
+              if [ "$API_DOCKER_HEALTHY" != "true" ]; then
+
+                echo "API Docker health verification failed."
+
+                sudo docker compose ps || true
+                sudo docker compose logs --tail=100 api || true
+
+                return 1
+              fi
+
+            else
+
+              echo "API Docker healthcheck is not configured in this version."
+              echo "API HTTP health check passed; skipping Docker health status verification."
+
+            fi
+
+            # ----------------------------------
+            # Redis health check
+            # ----------------------------------
+
+            echo "Verifying Redis health..."
+
+            REDIS_CONTAINER_ID=$(sudo docker compose ps -q redis) || return 1
+
+            if [ -z "$REDIS_CONTAINER_ID" ]; then
+              echo "Redis container not found."
+              sudo docker compose ps || true
+              return 1
+            fi
+
+            REDIS_STATUS=$(sudo docker inspect \
+              --format '{{.State.Health.Status}}' \
+              "$REDIS_CONTAINER_ID") || return 1
+
+            if [ "$REDIS_STATUS" != "healthy" ]; then
+
+              echo "Redis is not healthy. Status: $REDIS_STATUS"
+
+              sudo docker compose ps || true
+              sudo docker compose logs --tail=100 redis || true
+
+              return 1
+            fi
+
+            echo "Redis health check passed."
+
+            # ----------------------------------
+            # Worker availability check
+            # ----------------------------------
+
+            echo "Verifying worker availability..."
+
+            WORKER_CONTAINER_ID=$(sudo docker compose ps -q worker) || return 1
+
+            if [ -z "$WORKER_CONTAINER_ID" ]; then
+              echo "Worker container not found."
+              sudo docker compose ps || true
+              return 1
+            fi
+
+            WORKER_STATUS=$(sudo docker inspect \
+              --format '{{.State.Status}}' \
+              "$WORKER_CONTAINER_ID") || return 1
+
+            if [ "$WORKER_STATUS" != "running" ]; then
+
+              echo "Worker is not running. Status: $WORKER_STATUS"
+
+              sudo docker compose ps || true
+              sudo docker compose logs --tail=100 worker || true
+
+              return 1
+            fi
+
+            echo "Worker availability check passed."
+
+            # ----------------------------------
+            # Final service status
+            # ----------------------------------
+
+            echo ""
+            echo "Final production service status:"
+
+            sudo docker compose ps || return 1
+
+            echo "All deployment health checks passed."
+
+            return 0
+          }
+
+          # --------------------------------------
+          # STEP 7.5: Deploy new version
+          # --------------------------------------
+
+          echo ""
+          echo "Starting new production deployment..."
+
+          DEPLOYMENT_SUCCESSFUL=false
+
+          if deploy_and_verify "$DEPLOY_SHA"; then
+
+            echo "New application version passed all health checks."
+
+            # ----------------------------------
+            # STEP 7.6: Save successful SHA
+            # ----------------------------------
+
+            echo "Updating successful deployment state..."
+
+            if write_deployment_state "$DEPLOY_SHA"; then
+
+              DEPLOYMENT_SUCCESSFUL=true
+
+              echo "Deployment state updated successfully."
+
+            else
+
+              echo "Deployment state update failed."
+              echo "The deployment will be rolled back."
+
+            fi
+
+          else
+
+            echo "New application deployment failed."
+
+          fi
+
+          # --------------------------------------
+          # STEP 7.7: Automatic rollback
+          # --------------------------------------
+
+          if [ "$DEPLOYMENT_SUCCESSFUL" != "true" ]; then
+
+            echo ""
+            echo "======================================"
+            echo "INITIATING AUTOMATIC ROLLBACK"
+            echo "======================================"
+
+            echo "Failed deployment: $DEPLOY_SHA"
+            echo "Restoring previous deployment: $PREVIOUS_DEPLOY_SHA"
+
+            if deploy_and_verify "$PREVIOUS_DEPLOY_SHA"; then
+
+              echo "Previous application version restored successfully."
+
+              if write_deployment_state "$PREVIOUS_DEPLOY_SHA"; then
+
+                echo "Previous deployment state confirmed."
+
+                echo "ROLLBACK SUCCESSFUL."
+
+                echo "Production has been restored to:"
+                echo "$PREVIOUS_DEPLOY_SHA"
+
+                echo "The new deployment failed, but the previous version is running."
+
+                exit 1
+
+              else
+
+                echo "CRITICAL: Rollback succeeded, but deployment state could not be saved."
+                echo "The existing state file has been preserved."
+
+                exit 1
+
+              fi
+
+            else
+
+              echo ""
+              echo "======================================"
+              echo "CRITICAL: AUTOMATIC ROLLBACK FAILED"
+              echo "======================================"
+
+              echo "Previous commit: $PREVIOUS_DEPLOY_SHA"
+
+              sudo docker compose ps || true
+
+              sudo docker compose logs --tail=200 api worker redis || true
+
+              echo "Production requires manual investigation."
+
+              exit 1
+
+            fi
+
+          fi
+
+          echo ""
+          echo "======================================"
+          echo "PRODUCTION DEPLOYMENT SUCCESSFUL"
+          echo "======================================"
+
+          echo "Successfully deployed commit: $DEPLOY_SHA"
 
           REMOTE_SCRIPT
 
